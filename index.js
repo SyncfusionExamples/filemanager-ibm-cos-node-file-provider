@@ -642,8 +642,8 @@ function getCurrentFolderDetails(req, hasChild) {
         name: folderData && folderData.name ? folderData.name : folderName,
         size: 0,
         isFile: false,
-        dateModified: folderData && folderData.dateCreated ? folderData.dateCreated : new Date(),
-        dateCreated: folderData && folderData.dateModified ? folderData.dateModified : new Date(),
+        dateModified: folderData && folderData.dateModified ? folderData.dateModified : new Date(),
+        dateCreated: folderData && folderData.dateCreated ? folderData.dateCreated : new Date(),
         filterPath: folderData && typeof folderData.filterPath === "string" ? folderData.filterPath : parentPath,
         type: "",
         hasChild: hasChild
@@ -732,10 +732,10 @@ function getReservedNameKey(key, isFile) {
 }
 
 function getUniqueCopyName(name, targetPath, reservedNames, isFile) {
-    var nameParts = name.split(".");
-    var hasExtension = name.indexOf(".") !== -1;
-    var extension = hasExtension ? "." + nameParts.pop() : "";
-    var baseName = hasExtension ? nameParts.join(".") : name;
+    var dotIndex = name.lastIndexOf(".");
+    var hasExtension = isFile && dotIndex > 0;
+    var extension = hasExtension ? name.substring(dotIndex) : "";
+    var baseName = hasExtension ? name.substring(0, dotIndex) : name;
     var attempt = 1;
 
     function checkNextName() {
@@ -758,74 +758,89 @@ function getUniqueCopyName(name, targetPath, reservedNames, isFile) {
     return checkNextName();
 }
 
-function copyCOSItem(item, sourcePath, targetPath, destinationName) {
-    var sourceKey = getCOSKey(sourcePath, item.name);
-    var destinationKey = getCOSKey(targetPath, destinationName);
+var COS_BATCH_SIZE = 25;
 
-    if (item.isFile) {
-        return cos.copyObject({
-            Bucket: awsConfig.bucketName,
-            CopySource: encodeURIComponent("/" + awsConfig.bucketName + "/" + sourceKey),
-            Key: destinationKey
-        }).promise();
-    }
-
-    var sourcePrefix = sourceKey + "/";
-    var destinationPrefix = destinationKey + "/";
-    return listCOSObjects(sourcePrefix).then(function (sourceObjects) {
-        if (sourceObjects.length === 0) {
-            var error = new Error("The source folder could not be found.");
-            error.statusCode = 404;
-            throw error;
+function runInBatches(tasks) {
+    var index = 0;
+    function next() {
+        if (index >= tasks.length) {
+            return Promise.resolve();
         }
-        return Promise.all(sourceObjects.map(function (object) {
-            var relativePath = object.Key.slice(sourcePrefix.length);
-            return cos.copyObject({
-                Bucket: awsConfig.bucketName,
-                CopySource: encodeURIComponent("/" + awsConfig.bucketName + "/" + object.Key),
-                Key: destinationPrefix + relativePath
-            }).promise();
-        }));
-    });
+        var batch = tasks.slice(index, index + COS_BATCH_SIZE);
+        index += COS_BATCH_SIZE;
+        return Promise.all(batch.map(function (task) { return task(); })).then(next);
+    }
+    return next();
 }
 
-function deleteCOSItem(item, sourcePath) {
+function getSourceSnapshot(item, sourcePath) {
     var sourceKey = getCOSKey(sourcePath, item.name);
     if (item.isFile) {
-        return cos.deleteObject({
-            Bucket: awsConfig.bucketName,
-            Key: sourceKey
-        }).promise();
+        return Promise.resolve([sourceKey]);
     }
-
     return listCOSObjects(sourceKey + "/").then(function (sourceObjects) {
         if (sourceObjects.length === 0) {
             var error = new Error("The source folder could not be found.");
             error.statusCode = 404;
             throw error;
         }
-        return Promise.all(sourceObjects.map(function (object) {
-            return cos.deleteObject({
-                Bucket: awsConfig.bucketName,
-                Key: object.Key
-            }).promise();
-        }));
+        return sourceObjects.map(function (object) { return object.Key; });
     });
 }
 
+function copyCOSKeys(sourceKeys, sourceRoot, destinationRoot, isFile) {
+    return runInBatches(sourceKeys.map(function (key) {
+        return function () {
+            return cos.copyObject({
+                Bucket: awsConfig.bucketName,
+                CopySource: encodeURIComponent("/" + awsConfig.bucketName + "/" + key),
+                Key: isFile ? destinationRoot : destinationRoot + "/" + key.slice(sourceRoot.length + 1)
+            }).promise();
+        };
+    }));
+}
+
+function deleteCOSKeys(keys) {
+    return runInBatches(keys.map(function (key) {
+        return function () {
+            return cos.deleteObject({
+                Bucket: awsConfig.bucketName,
+                Key: key
+            }).promise();
+        };
+    }));
+}
+
 function transferCOSItem(item, sourcePath, targetPath, destinationName, action) {
-    return copyCOSItem(item, sourcePath, targetPath, destinationName).then(function () {
-        if (action === "move") {
-            return deleteCOSItem(item, sourcePath);
-        }
+    var sourceKey = getCOSKey(sourcePath, item.name);
+    var destinationKey = getCOSKey(targetPath, destinationName);
+    return getSourceSnapshot(item, sourcePath).then(function (snapshot) {
+        return copyCOSKeys(snapshot, sourceKey, destinationKey, item.isFile).then(function () {
+            if (action === "move") {
+                return deleteCOSKeys(snapshot);
+            }
+        });
     });
+}
+
+function isMoveIntoSelf(item, sourcePath, targetPath) {
+    var sourceFolder = normalizeCOSPath(sourcePath);
+    var target = normalizeCOSPath(targetPath);
+    if (sourceFolder === target) {
+        return true;
+    }
+    if (item.isFile) {
+        return false;
+    }
+    var sourceKey = getCOSKey(sourcePath, item.name);
+    return target === sourceKey || target.indexOf(sourceKey + "/") === 0;
 }
 
 function copyItems(req, res, action) {
     var body = req.body || {};
     var items = body.data;
     var names = body.names;
-    var renameFiles = Array.isArray(body.renameFiles) ? body.renameFiles : [];
+    var renameFiles = Array.isArray(body.renameFiles) ? body.renameFiles.slice() : [];
     var targetPath = body.targetPath || "/";
     var conflicts = [];
     var files = [];
@@ -841,12 +856,25 @@ function copyItems(req, res, action) {
         return;
     }
 
+    if (action === "move" && items.some(function (item) {
+        return isMoveIntoSelf(item, typeof item.filterPath === "string" ? item.filterPath : body.path, targetPath);
+    })) {
+        responseDetails(res, {
+            files: null,
+            error: { code: "400", message: "The destination folder is the same as the source folder.", fileExists: null },
+            details: null,
+            cwd: null
+        });
+        return;
+    }
+
     items.reduce(function (operation, item, index) {
         return operation.then(function () {
             var name = names[index] || item.name;
             var destinationKey = getCOSKey(targetPath, name);
             var sourcePath = typeof item.filterPath === "string" ? item.filterPath : body.path;
-            var renameConfirmed = renameFiles.indexOf(name) !== -1;
+            var renameIndex = renameFiles.indexOf(name);
+            var renameConfirmed = renameIndex !== -1;
             var reservedKey = getReservedNameKey(destinationKey, item.isFile);
             var resolvedName = name;
             var wasConflict = false;
@@ -858,6 +886,7 @@ function copyItems(req, res, action) {
                 }
 
                 if (state.exists || reservedNames[reservedKey]) {
+                    renameFiles.splice(renameIndex, 1);
                     return getUniqueCopyName(name, targetPath, reservedNames, item.isFile).then(function (uniqueName) {
                         resolvedName = uniqueName;
                         return transferCOSItem(item, sourcePath, targetPath, resolvedName, action);
@@ -1313,9 +1342,12 @@ app.post('/', function (req, res) {
  * Server serving port
  */
 var runPort = process.env.PORT || 8090;
-var server = app.listen(runPort, function () {
-    server.setTimeout(10 * 60 * 1000);
-    var host = server.address().address;
-    var port = server.address().port;
-    console.log("Example app listening at http://%s:%s", host, port);
-});
+if (require.main === module) {
+    var server = app.listen(runPort, function () {
+        server.setTimeout(10 * 60 * 1000);
+        var host = server.address().address;
+        var port = server.address().port;
+        console.log("Example app listening at http://%s:%s", host, port);
+    });
+}
+module.exports = app;
