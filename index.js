@@ -819,28 +819,11 @@ function isMoveIntoSelf(item, sourcePath, targetPath) {
     return target === sourceKey || target.indexOf(sourceKey + "/") === 0;
 }
 
-function getRenameConfirmationCounts(renameFiles, items, names) {
-    var counts = Object.create(null);
-    var matchedItems = [];
-    renameFiles.forEach(function (name) {
-        for (var i = 0; i < items.length; i++) {
-            var itemName = names[i] || items[i].name;
-            if (!matchedItems[i] && itemName === name) {
-                var key = getReservedNameKey(name, items[i].isFile);
-                counts[key] = (counts[key] || 0) + 1;
-                matchedItems[i] = true;
-                break;
-            }
-        }
-    });
-    return counts;
-}
-
 function copyItems(req, res, action) {
     var body = req.body || {};
     var items = body.data;
     var names = body.names;
-    var renameFiles = Array.isArray(body.renameFiles) ? body.renameFiles : [];
+    var renameFiles = Array.isArray(body.renameFiles) ? body.renameFiles.slice() : [];
     var targetPath = body.targetPath || "/";
     var conflicts = [];
     var files = [];
@@ -855,8 +838,6 @@ function copyItems(req, res, action) {
         });
         return;
     }
-
-    var renameConfirmationCounts = getRenameConfirmationCounts(renameFiles, items, names);
 
     if (action === "move" && items.some(function (item) {
         return isMoveIntoSelf(item, typeof item.filterPath === "string" ? item.filterPath : body.path, targetPath);
@@ -875,22 +856,18 @@ function copyItems(req, res, action) {
             var name = names[index] || item.name;
             var destinationKey = getCOSKey(targetPath, name);
             var sourcePath = typeof item.filterPath === "string" ? item.filterPath : body.path;
-            var renameConfirmationKey = getReservedNameKey(name, item.isFile);
-            var renameConfirmed = renameConfirmationCounts[renameConfirmationKey] > 0;
             var reservedKey = getReservedNameKey(destinationKey, item.isFile);
             var resolvedName = name;
             var wasConflict = false;
             return getCopyDestinationState(destinationKey, item.isFile).then(function (state) {
-                if ((state.exists || reservedNames[reservedKey]) && !renameConfirmed) {
-                    conflicts.push(name);
-                    wasConflict = true;
-                    return;
-                }
-
                 if (state.exists || reservedNames[reservedKey]) {
-                    if (renameConfirmed) {
-                        renameConfirmationCounts[renameConfirmationKey]--;
+                    var renameIndex = renameFiles.indexOf(name);
+                    if (renameIndex === -1) {
+                        conflicts.push(name);
+                        wasConflict = true;
+                        return;
                     }
+                    renameFiles.splice(renameIndex, 1);
                     return getUniqueCopyName(name, targetPath, reservedNames, item.isFile).then(function (uniqueName) {
                         resolvedName = uniqueName;
                         return transferCOSItem(item, sourcePath, targetPath, resolvedName, action);
