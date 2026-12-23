@@ -16,7 +16,7 @@ const multer = require('multer');
 const fs = require('fs');
 const cors = require('cors')
 const fsExtra = require('fs-extra');
-const uploadTempDir = path.join(os.tmpdir(), 'ibm-cos-file-manager');
+const uploadTempPrefix = path.join(os.tmpdir(), 'ibm-cos-file-manager-upload');
 const downloadTempPrefix = path.join(os.tmpdir(), 'ibm-cos-file-manager-download');
 // Sets default config to development node
 const config = require('config');
@@ -26,8 +26,6 @@ const awsConfig = config.get('config');
 var cos = new AWS.S3(awsConfig);
 // Store the list of promised cloud objects
 var promiseList = [];
-// Multer to upload the files to the server
-var fileName = [];
 // Sets the response content type
 const ContentType = 'application/octet-stream';
 // MULTER CONFIG: To get file photos to temp server storage
@@ -37,14 +35,17 @@ const multerConfig = {
 
         // Specify destination
         destination: function (req, file, next) {
-            if (!fs.existsSync(uploadTempDir)) {
-                fs.mkdirSync(uploadTempDir);
+            try {
+                if (!req.uploadTempDir) {
+                    req.uploadTempDir = fs.mkdtempSync(uploadTempPrefix + '-');
+                }
+                next(null, req.uploadTempDir);
+            } catch (err) {
+                next(err);
             }
-            next(null, uploadTempDir);
         },
         // Specify the filename to be unique
         filename: function (req, file, next) {
-            fileName.push(file.originalname);
             next(null, file.originalname);
         }
     }),
@@ -79,32 +80,36 @@ app.get('/GetImage', function (req, res) {
 /**
  * Handles the upload request
  */
-app.post('/Upload', multer(multerConfig).any('uploadFiles'), function (req, res) {
-    for (var index = 0; index < fileName.length; index++) {
-        var id = index;
-        var data = fs.readFileSync(path.join(uploadTempDir, fileName[id]));
-        var uploadedFileName = fileName[id];
-        promiseList.push(new Promise((resolve, reject) => {
-            cos.putObject({
-                Bucket: awsConfig.bucketName,
-                Key: (req.body.path + uploadedFileName).substr(1, (req.body.path + uploadedFileName).length),
-                Body: Buffer.from(data, 'base64'),
-                ContentType: ContentType
-            }, function (data) {
-                resolve();
-            })
-        }));
-    }
-    Promise.all(promiseList).then(function (data) {
-        res.send('Success');
-        fileName = [];
-        fsExtra.emptyDir(uploadTempDir)
-            .then(() => {
-                fs.rmdirSync(uploadTempDir)
-            })
-            .catch(err => {
-                console.error(err)
-            })
+app.post('/Upload', function (req, res) {
+    multer(multerConfig).any('uploadFiles')(req, res, function (uploadErr) {
+        var cleanup = function () {
+            if (req.uploadTempDir) {
+                fsExtra.remove(req.uploadTempDir).catch(console.error);
+            }
+        };
+        if (uploadErr) {
+            cleanup();
+            console.error(uploadErr);
+            return res.status(500).send('Unable to upload the selected files.');
+        }
+        var uploads = (req.files || []).map(function (file) {
+            return new Promise(function (resolve, reject) {
+                cos.putObject({
+                    Bucket: awsConfig.bucketName,
+                    Key: (req.body.path + file.originalname).substr(1),
+                    Body: fs.readFileSync(file.path),
+                    ContentType: ContentType
+                }, function (err) {
+                    err ? reject(err) : resolve();
+                });
+            });
+        });
+        Promise.all(uploads).then(function () {
+            res.send('Success');
+        }).catch(function (err) {
+            console.error(err);
+            res.status(500).send('Unable to upload the selected files.');
+        }).then(cleanup);
     });
 });
 
@@ -162,6 +167,9 @@ app.post('/Download', async function (req, res) {
 
         function getObjectKey(name, item) {
             var itemPath = item && typeof item.filterPath === 'string' ? item.filterPath : downloadObj.path;
+            if (typeof itemPath !== 'string') {
+                throw new Error('Download path is missing.');
+            }
             return (itemPath.replace(/\/+$/, '') + '/' + name.replace(/^\/+/, '')).replace(/^\/+/, '');
         }
 
@@ -198,10 +206,8 @@ app.post('/Download', async function (req, res) {
         }
 
         var fileNameCounts = downloadObj.data.reduce(function (counts, item) {
-            if (item.isFile) {
-                var fileName = path.basename(item.name).toLowerCase();
-                counts[fileName] = (counts[fileName] || 0) + 1;
-            }
+            var itemName = path.basename(item.name.replace(/[\\/]+$/, '')).toLowerCase();
+            counts[itemName] = (counts[itemName] || 0) + 1;
             return counts;
         }, {});
         var selectedItems = downloadObj.data.map(async function (item) {
@@ -233,6 +239,9 @@ app.post('/Download', async function (req, res) {
             } while (marker);
 
             var folderName = path.basename(item.name.replace(/[\\/]+$/, ''));
+            if (fileNameCounts[folderName.toLowerCase()] > 1) {
+                folderName = folderPrefix.replace(/\/+$/, '');
+            }
             var folderPath = getTargetPath(filesDir, folderName);
             fsExtra.ensureDirSync(folderPath);
             await Promise.all(objects.filter(function (object) {
@@ -275,7 +284,7 @@ app.post('/Download', async function (req, res) {
         });
     } catch (err) {
         if (requestTempDir) {
-            await fsExtra.remove(requestTempDir);
+            await fsExtra.remove(requestTempDir).catch(console.error);
         }
         console.error(err);
         if (!res.headersSent) {
@@ -690,8 +699,7 @@ function copyMoveOperations(action, req, res) {
                 }).promise().then(function (data) {
                     if (Array.isArray(req.body.names)) {
                         for (var i = 0; i < req.body.names.length; i++) {
-                            var tempPath = path.join("./temp/", data.$response.request.params.Key);
-                            if (path.extname(tempPath) != "") {
+                            if (path.extname(data.$response.request.params.Key) != "") {
                                 cos.putObject({
                                     Bucket: awsConfig.bucketName,
                                     Key: (req.body.targetPath + req.body.names[i]).substr(1, (req.body.targetPath + req.body.names[i]).length),
@@ -730,9 +738,8 @@ function copyMoveOperations(action, req, res) {
                         Bucket: awsConfig.bucketName,
                         Key: data.Contents[i].Key
                     }).promise().then(function (data) {
-                        var tempPath = path.join("./temp/", data.$response.request.params.Key);
                         var fileName = path.basename(data.$response.request.params.Key);
-                        if (path.extname(tempPath) != "") {
+                        if (path.extname(data.$response.request.params.Key) != "") {
                             cos.putObject({
                                 Bucket: awsConfig.bucketName,
                                 Key: (req.body.targetPath + req.body.names[0] + "/" + fileName).substr(1, ((req.body.targetPath + req.body.names[0] + "/" + fileName).length - 1)),
