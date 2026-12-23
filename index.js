@@ -113,24 +113,26 @@ app.post('/Upload', multer(multerConfig).any('uploadFiles'), function (req, res)
  */
 var getFolder = (function () {
     function buildTree(tree, parts) {
-        var lastDirectory = 'root';
         var directoryPath = '';
-        parts.forEach(function (part) {
+        var names = parts.filter(function (part) {
             var name = part.trim();
-            if (!name || !!name.match(/^\/$/)) {
-                return;
-            }
-            if (name.indexOf('.') === -1) {
-                lastDirectory = name;
-                directoryPath += lastDirectory + '/';
-                if (!tree[name]) {
+            return name && name !== '/';
+        });
+        var isFolderMarker = parts.length > 1 && parts[parts.length - 1].trim() === '';
+
+        names.forEach(function (name, index) {
+            var isDirectory = index < names.length - 1 || isFolderMarker;
+            if (isDirectory) {
+                directoryPath += name + '/';
+                if (!tree[directoryPath]) {
                     tree[directoryPath] = {
                         path: directoryPath,
                         files: []
                     };
                 }
             } else {
-                tree[directoryPath].files.push(name);
+                var parent = directoryPath ? tree[directoryPath] : tree.root;
+                parent.files.push(name);
             }
         });
     }
