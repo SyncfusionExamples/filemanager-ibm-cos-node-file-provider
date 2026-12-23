@@ -654,13 +654,15 @@ function getCurrentFolderDetails(req, hasChild) {
    * Function to get the error details
    */
    function getErrorDetails(req, res) {
-    var errorMsg = new Error();
-    errorMsg.message = "A file or folder with the name " + req.body.name + " already exists.";
-    errorMsg.code = "400";
-    response = { error: errorMsg };
-    response = JSON.stringify(response);
-    res.setHeader('Content-Type', 'application/json');
-    res.json(response);
+    responseDetails(res, {
+        files: null,
+        error: {
+            message: "A file or folder with the name " + req.body.name + " already exists.",
+            code: "400"
+        },
+        details: null,
+        cwd: null
+    });
 }
 
 function normalizeCOSPath(value) {
@@ -758,21 +760,6 @@ function getUniqueCopyName(name, targetPath, reservedNames, isFile) {
     return checkNextName();
 }
 
-var COS_BATCH_SIZE = 25;
-
-function runInBatches(tasks) {
-    var index = 0;
-    function next() {
-        if (index >= tasks.length) {
-            return Promise.resolve();
-        }
-        var batch = tasks.slice(index, index + COS_BATCH_SIZE);
-        index += COS_BATCH_SIZE;
-        return Promise.all(batch.map(function (task) { return task(); })).then(next);
-    }
-    return next();
-}
-
 function getSourceSnapshot(item, sourcePath) {
     var sourceKey = getCOSKey(sourcePath, item.name);
     if (item.isFile) {
@@ -789,25 +776,21 @@ function getSourceSnapshot(item, sourcePath) {
 }
 
 function copyCOSKeys(sourceKeys, sourceRoot, destinationRoot, isFile) {
-    return runInBatches(sourceKeys.map(function (key) {
-        return function () {
-            return cos.copyObject({
-                Bucket: awsConfig.bucketName,
-                CopySource: encodeURIComponent("/" + awsConfig.bucketName + "/" + key),
-                Key: isFile ? destinationRoot : destinationRoot + "/" + key.slice(sourceRoot.length + 1)
-            }).promise();
-        };
+    return Promise.all(sourceKeys.map(function (key) {
+        return cos.copyObject({
+            Bucket: awsConfig.bucketName,
+            CopySource: encodeURIComponent("/" + awsConfig.bucketName + "/" + key),
+            Key: isFile ? destinationRoot : destinationRoot + "/" + key.slice(sourceRoot.length + 1)
+        }).promise();
     }));
 }
 
 function deleteCOSKeys(keys) {
-    return runInBatches(keys.map(function (key) {
-        return function () {
-            return cos.deleteObject({
-                Bucket: awsConfig.bucketName,
-                Key: key
-            }).promise();
-        };
+    return Promise.all(keys.map(function (key) {
+        return cos.deleteObject({
+            Bucket: awsConfig.bucketName,
+            Key: key
+        }).promise();
     }));
 }
 
@@ -836,11 +819,28 @@ function isMoveIntoSelf(item, sourcePath, targetPath) {
     return target === sourceKey || target.indexOf(sourceKey + "/") === 0;
 }
 
+function getRenameConfirmationCounts(renameFiles, items, names) {
+    var counts = Object.create(null);
+    var matchedItems = [];
+    renameFiles.forEach(function (name) {
+        for (var i = 0; i < items.length; i++) {
+            var itemName = names[i] || items[i].name;
+            if (!matchedItems[i] && itemName === name) {
+                var key = getReservedNameKey(name, items[i].isFile);
+                counts[key] = (counts[key] || 0) + 1;
+                matchedItems[i] = true;
+                break;
+            }
+        }
+    });
+    return counts;
+}
+
 function copyItems(req, res, action) {
     var body = req.body || {};
     var items = body.data;
     var names = body.names;
-    var renameFiles = Array.isArray(body.renameFiles) ? body.renameFiles.slice() : [];
+    var renameFiles = Array.isArray(body.renameFiles) ? body.renameFiles : [];
     var targetPath = body.targetPath || "/";
     var conflicts = [];
     var files = [];
@@ -855,6 +855,8 @@ function copyItems(req, res, action) {
         });
         return;
     }
+
+    var renameConfirmationCounts = getRenameConfirmationCounts(renameFiles, items, names);
 
     if (action === "move" && items.some(function (item) {
         return isMoveIntoSelf(item, typeof item.filterPath === "string" ? item.filterPath : body.path, targetPath);
@@ -873,8 +875,8 @@ function copyItems(req, res, action) {
             var name = names[index] || item.name;
             var destinationKey = getCOSKey(targetPath, name);
             var sourcePath = typeof item.filterPath === "string" ? item.filterPath : body.path;
-            var renameIndex = renameFiles.indexOf(name);
-            var renameConfirmed = renameIndex !== -1;
+            var renameConfirmationKey = getReservedNameKey(name, item.isFile);
+            var renameConfirmed = renameConfirmationCounts[renameConfirmationKey] > 0;
             var reservedKey = getReservedNameKey(destinationKey, item.isFile);
             var resolvedName = name;
             var wasConflict = false;
@@ -886,7 +888,9 @@ function copyItems(req, res, action) {
                 }
 
                 if (state.exists || reservedNames[reservedKey]) {
-                    renameFiles.splice(renameIndex, 1);
+                    if (renameConfirmed) {
+                        renameConfirmationCounts[renameConfirmationKey]--;
+                    }
                     return getUniqueCopyName(name, targetPath, reservedNames, item.isFile).then(function (uniqueName) {
                         resolvedName = uniqueName;
                         return transferCOSItem(item, sourcePath, targetPath, resolvedName, action);
@@ -945,6 +949,37 @@ function copyItems(req, res, action) {
 function copyMoveOperations(action, req, res) {
     copyItems(req, res, action);
 }
+
+app.post('/', function (req, res, next) {
+    if (!req.body || req.body.action !== "rename") {
+        return next();
+    }
+
+    var item = Array.isArray(req.body.data) ? req.body.data[0] : null;
+    if (!item || typeof req.body.newName !== "string") {
+        return next();
+    }
+
+    var destinationKey = getCOSKey(req.body.path, req.body.newName);
+    getCopyDestinationState(destinationKey, item.isFile).then(function (state) {
+        if (state.exists) {
+            getErrorDetails(req, res);
+            return;
+        }
+        next();
+    }).catch(function (error) {
+        console.error(error);
+        responseDetails(res, {
+            files: null,
+            error: {
+                code: "500",
+                message: "Unable to verify whether the destination name already exists."
+            },
+            details: null,
+            cwd: null
+        });
+    });
+});
 
 app.post('/', function (req, res) {
     req.setTimeout(0);
@@ -1342,12 +1377,9 @@ app.post('/', function (req, res) {
  * Server serving port
  */
 var runPort = process.env.PORT || 8090;
-if (require.main === module) {
-    var server = app.listen(runPort, function () {
-        server.setTimeout(10 * 60 * 1000);
-        var host = server.address().address;
-        var port = server.address().port;
-        console.log("Example app listening at http://%s:%s", host, port);
-    });
-}
-module.exports = app;
+var server = app.listen(runPort, function () {
+    server.setTimeout(10 * 60 * 1000);
+    var host = server.address().address;
+    var port = server.address().port;
+    console.log("Example app listening at http://%s:%s", host, port);
+});
