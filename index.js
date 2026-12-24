@@ -191,6 +191,14 @@ app.post('/Download', async function (req, res) {
             });
         }
 
+        async function settleAll(promises) {
+            var results = await Promise.allSettled(promises);
+            var rejected = results.find(function (result) { return result.status === 'rejected'; });
+            if (rejected) {
+                throw rejected.reason;
+            }
+        }
+
         if (downloadObj.names.length === 1 && downloadObj.data[0].isFile) {
             var filePath = getTargetPath(filesDir, path.basename(downloadObj.names[0]));
             await writeObject(getObjectKey(downloadObj.names[0], downloadObj.data[0]), filePath);
@@ -244,7 +252,7 @@ app.post('/Download', async function (req, res) {
             }
             var folderPath = getTargetPath(filesDir, folderName);
             fsExtra.ensureDirSync(folderPath);
-            await Promise.all(objects.filter(function (object) {
+            await settleAll(objects.filter(function (object) {
                 return object.Key !== folderPrefix;
             }).map(function (object) {
                 var relativeKey = object.Key.slice(folderPrefix.length);
@@ -259,7 +267,7 @@ app.post('/Download', async function (req, res) {
             }));
         });
 
-        await Promise.all(selectedItems);
+        await settleAll(selectedItems);
 
         var zipPath = path.join(requestTempDir, 'Files.zip');
         var archive = archiver('zip', { zlib: { level: 9 } });
