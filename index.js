@@ -655,11 +655,11 @@ function getCurrentFolderDetails(req, hasChild) {
    /**
    * Function to get the error details
    */
-   function getErrorDetails(req, res) {
+   function getErrorDetails(req, res, conflictingName) {
     responseDetails(res, {
         files: null,
         error: {
-            message: "A file or folder with the name " + req.body.name + " already exists.",
+            message: "A file or folder with the name " + (conflictingName || req.body.name) + " already exists.",
             code: "400"
         },
         details: null,
@@ -710,24 +710,26 @@ function isCOSNotFound(error) {
 }
 
 function getCopyDestinationState(key, isFile) {
-    var fileExists = cos.headObject({
-        Bucket: awsConfig.bucketName,
-        Key: key
-    }).promise().then(function () {
-        return true;
-    }, function (error) {
-        if (isCOSNotFound(error)) {
-            return false;
-        }
-        throw error;
-    });
+    if (isFile) {
+        return cos.headObject({
+            Bucket: awsConfig.bucketName,
+            Key: key
+        }).promise().then(function () {
+            return { exists: true };
+        }, function (error) {
+            if (isCOSNotFound(error)) {
+                return { exists: false };
+            }
+            throw error;
+        });
+    }
 
-    return Promise.all([fileExists, listCOSObjects(key + "/")]).then(function (results) {
-        return {
-            fileExists: results[0],
-            folderObjects: results[1],
-            exists: isFile ? results[0] : results[1].length > 0
-        };
+    return cos.listObjects({
+        Bucket: awsConfig.bucketName,
+        Prefix: key + "/",
+        MaxKeys: 1
+    }).promise().then(function (data) {
+        return { exists: Array.isArray(data.Contents) && data.Contents.length > 0 };
     });
 }
 
@@ -939,10 +941,11 @@ app.post('/', function (req, res, next) {
         return next();
     }
 
-    var destinationKey = getCOSKey(req.body.path, req.body.newName);
+    var sourcePath = typeof item.filterPath === "string" ? item.filterPath : req.body.path;
+    var destinationKey = getCOSKey(sourcePath, req.body.newName);
     getCopyDestinationState(destinationKey, item.isFile).then(function (state) {
         if (state.exists) {
-            getErrorDetails(req, res);
+            getErrorDetails(req, res, req.body.newName);
             return;
         }
         next();
