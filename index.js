@@ -707,7 +707,8 @@ function copyMoveOperations(action, req, res) {
                 }).promise().then(function (data) {
                     if (Array.isArray(req.body.names)) {
                         for (var i = 0; i < req.body.names.length; i++) {
-                            if (path.extname(data.$response.request.params.Key) != "") {
+                            var tempPath = path.join("./temp/", data.$response.request.params.Key);
+                            if (path.extname(tempPath) != "") {
                                 cos.putObject({
                                     Bucket: awsConfig.bucketName,
                                     Key: (req.body.targetPath + req.body.names[i]).substr(1, (req.body.targetPath + req.body.names[i]).length),
@@ -746,8 +747,9 @@ function copyMoveOperations(action, req, res) {
                         Bucket: awsConfig.bucketName,
                         Key: data.Contents[i].Key
                     }).promise().then(function (data) {
+                        var tempPath = path.join("./temp/", data.$response.request.params.Key);;
                         var fileName = path.basename(data.$response.request.params.Key);
-                        if (path.extname(data.$response.request.params.Key) != "") {
+                        if (path.extname(tempPath) != "") {
                             cos.putObject({
                                 Bucket: awsConfig.bucketName,
                                 Key: (req.body.targetPath + req.body.names[0] + "/" + fileName).substr(1, ((req.body.targetPath + req.body.names[0] + "/" + fileName).length - 1)),
