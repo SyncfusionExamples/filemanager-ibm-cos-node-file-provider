@@ -113,24 +113,26 @@ app.post('/Upload', multer(multerConfig).any('uploadFiles'), function (req, res)
  */
 var getFolder = (function () {
     function buildTree(tree, parts) {
-        var lastDirectory = 'root';
         var directoryPath = '';
-        parts.forEach(function (part) {
+        var names = parts.filter(function (part) {
             var name = part.trim();
-            if (!name || !!name.match(/^\/$/)) {
-                return;
-            }
-            if (name.indexOf('.') === -1) {
-                lastDirectory = name;
-                directoryPath += lastDirectory + '/';
-                if (!tree[name]) {
+            return name && name !== '/';
+        });
+        var isFolderMarker = parts.length > 1 && parts[parts.length - 1].trim() === '';
+
+        names.forEach(function (name, index) {
+            var isDirectory = index < names.length - 1 || isFolderMarker;
+            if (isDirectory) {
+                directoryPath += name + '/';
+                if (!tree[directoryPath]) {
                     tree[directoryPath] = {
                         path: directoryPath,
                         files: []
                     };
                 }
             } else {
-                tree[directoryPath].files.push(name);
+                var parent = directoryPath ? tree[directoryPath] : tree.root;
+                parent.files.push(name);
             }
         });
     }
@@ -631,137 +633,335 @@ function responseDetails(res, response) {
     return cwd;
 }
 
+function getCurrentFolderDetails(req, hasChild) {
+    var folderData = Array.isArray(req.body.data) && req.body.data.length > 0 ? req.body.data[0] : null;
+    var currentPath = (req.body.path || "").replace(/\/+$/g, "");
+    var separatorIndex = currentPath.lastIndexOf("/");
+    var folderName = currentPath.substring(separatorIndex + 1);
+    var parentPath = separatorIndex >= 0 ? currentPath.substring(0, separatorIndex + 1) : "";
+
+    return {
+        name: folderData && folderData.name ? folderData.name : folderName,
+        size: 0,
+        isFile: false,
+        dateModified: folderData && folderData.dateModified ? folderData.dateModified : new Date(),
+        dateCreated: folderData && folderData.dateCreated ? folderData.dateCreated : new Date(),
+        filterPath: folderData && typeof folderData.filterPath === "string" ? folderData.filterPath : parentPath,
+        type: "",
+        hasChild: hasChild
+    };
+}
+
    /**
    * Function to get the error details
    */
-   function getErrorDetails(req, res) {
-    var errorMsg = new Error();
-    errorMsg.message = "A file or folder with the name " + req.body.name + " already exists.";
-    errorMsg.code = "400";
-    response = { error: errorMsg };
-    response = JSON.stringify(response);
-    res.setHeader('Content-Type', 'application/json');
-    res.json(response);
+   function getErrorDetails(req, res, conflictingName) {
+    responseDetails(res, {
+        files: null,
+        error: {
+            message: "A file or folder with the name " + (conflictingName || req.body.name) + " already exists.",
+            code: "400"
+        },
+        details: null,
+        cwd: null
+    });
+}
+
+function normalizeCOSPath(value) {
+    return (value || "").replace(/^\/+|\/+$/g, "");
+}
+
+function getCOSKey(folderPath, name) {
+    var folder = normalizeCOSPath(folderPath);
+    return folder ? folder + "/" + name : name;
+}
+
+function listCOSObjects(prefix) {
+    var objects = [];
+    var marker;
+
+    function listNextPage() {
+        var params = {
+            Bucket: awsConfig.bucketName,
+            Prefix: prefix
+        };
+        if (marker) {
+            params.Marker = marker;
+        }
+        return cos.listObjects(params).promise().then(function (data) {
+            var contents = data.Contents || [];
+            objects = objects.concat(contents);
+            if (data.IsTruncated) {
+                marker = data.NextMarker || (contents.length && contents[contents.length - 1].Key);
+                if (!marker) {
+                    throw new Error("COS returned a truncated listing without a continuation marker.");
+                }
+                return listNextPage();
+            }
+            return objects;
+        });
+    }
+
+    return listNextPage();
+}
+
+function isCOSNotFound(error) {
+    return error && (error.statusCode === 404 || error.code === "NotFound" || error.code === "NoSuchKey");
+}
+
+function getCopyDestinationState(key, isFile) {
+    if (isFile) {
+        return cos.headObject({
+            Bucket: awsConfig.bucketName,
+            Key: key
+        }).promise().then(function () {
+            return { exists: true };
+        }, function (error) {
+            if (isCOSNotFound(error)) {
+                return { exists: false };
+            }
+            throw error;
+        });
+    }
+
+    return cos.listObjects({
+        Bucket: awsConfig.bucketName,
+        Prefix: key + "/",
+        MaxKeys: 1
+    }).promise().then(function (data) {
+        return { exists: Array.isArray(data.Contents) && data.Contents.length > 0 };
+    });
+}
+
+function getReservedNameKey(key, isFile) {
+    return (isFile ? "file:" : "folder:") + key;
+}
+
+function getUniqueCopyName(name, targetPath, reservedNames, isFile) {
+    var dotIndex = name.lastIndexOf(".");
+    var hasExtension = isFile && dotIndex > 0;
+    var extension = hasExtension ? name.substring(dotIndex) : "";
+    var baseName = hasExtension ? name.substring(0, dotIndex) : name;
+    var attempt = 1;
+
+    function checkNextName() {
+        var candidate = baseName + "(" + attempt + ")" + extension;
+        var candidateKey = getCOSKey(targetPath, candidate);
+        var reservedKey = getReservedNameKey(candidateKey, isFile);
+        attempt++;
+        if (reservedNames[reservedKey]) {
+            return checkNextName();
+        }
+        return getCopyDestinationState(candidateKey, isFile).then(function (state) {
+            if (state.exists) {
+                return checkNextName();
+            }
+            reservedNames[reservedKey] = true;
+            return candidate;
+        });
+    }
+
+    return checkNextName();
+}
+
+function getSourceSnapshot(item, sourcePath) {
+    var sourceKey = getCOSKey(sourcePath, item.name);
+    if (item.isFile) {
+        return Promise.resolve([sourceKey]);
+    }
+    return listCOSObjects(sourceKey + "/").then(function (sourceObjects) {
+        if (sourceObjects.length === 0) {
+            var error = new Error("The source folder could not be found.");
+            error.statusCode = 404;
+            throw error;
+        }
+        return sourceObjects.map(function (object) { return object.Key; });
+    });
+}
+
+function copyCOSKeys(sourceKeys, sourceRoot, destinationRoot, isFile) {
+    return Promise.all(sourceKeys.map(function (key) {
+        return cos.copyObject({
+            Bucket: awsConfig.bucketName,
+            CopySource: encodeURIComponent("/" + awsConfig.bucketName + "/" + key),
+            Key: isFile ? destinationRoot : destinationRoot + "/" + key.slice(sourceRoot.length + 1)
+        }).promise();
+    }));
+}
+
+function deleteCOSKeys(keys) {
+    return Promise.all(keys.map(function (key) {
+        return cos.deleteObject({
+            Bucket: awsConfig.bucketName,
+            Key: key
+        }).promise();
+    }));
+}
+
+function transferCOSItem(item, sourcePath, targetPath, destinationName, action) {
+    var sourceKey = getCOSKey(sourcePath, item.name);
+    var destinationKey = getCOSKey(targetPath, destinationName);
+    return getSourceSnapshot(item, sourcePath).then(function (snapshot) {
+        return copyCOSKeys(snapshot, sourceKey, destinationKey, item.isFile).then(function () {
+            if (action === "move") {
+                return deleteCOSKeys(snapshot);
+            }
+        });
+    });
+}
+
+function isMoveIntoSelf(item, sourcePath, targetPath) {
+    var sourceFolder = normalizeCOSPath(sourcePath);
+    var target = normalizeCOSPath(targetPath);
+    if (sourceFolder === target) {
+        return true;
+    }
+    if (item.isFile) {
+        return false;
+    }
+    var sourceKey = getCOSKey(sourcePath, item.name);
+    return target === sourceKey || target.indexOf(sourceKey + "/") === 0;
+}
+
+function copyItems(req, res, action) {
+    var body = req.body || {};
+    var items = body.data;
+    var names = body.names;
+    var renameFiles = Array.isArray(body.renameFiles) ? body.renameFiles.slice() : [];
+    var targetPath = body.targetPath || "/";
+    var conflicts = [];
+    var files = [];
+    var reservedNames = Object.create(null);
+
+    if (!Array.isArray(items) || !Array.isArray(names) || items.length !== names.length) {
+        responseDetails(res, {
+            files: null,
+            error: { code: "400", message: "Invalid copy request.", fileExists: null },
+            details: null,
+            cwd: null
+        });
+        return;
+    }
+
+    if (action === "move" && items.some(function (item) {
+        return isMoveIntoSelf(item, typeof item.filterPath === "string" ? item.filterPath : body.path, targetPath);
+    })) {
+        responseDetails(res, {
+            files: null,
+            error: { code: "400", message: "The destination folder is the same as the source folder.", fileExists: null },
+            details: null,
+            cwd: null
+        });
+        return;
+    }
+
+    items.reduce(function (operation, item, index) {
+        return operation.then(function () {
+            var name = names[index] || item.name;
+            var destinationKey = getCOSKey(targetPath, name);
+            var sourcePath = typeof item.filterPath === "string" ? item.filterPath : body.path;
+            var reservedKey = getReservedNameKey(destinationKey, item.isFile);
+            var resolvedName = name;
+            var wasConflict = false;
+            return getCopyDestinationState(destinationKey, item.isFile).then(function (state) {
+                if (state.exists || reservedNames[reservedKey]) {
+                    var renameIndex = renameFiles.indexOf(name);
+                    if (renameIndex === -1) {
+                        conflicts.push(name);
+                        wasConflict = true;
+                        return;
+                    }
+                    renameFiles.splice(renameIndex, 1);
+                    return getUniqueCopyName(name, targetPath, reservedNames, item.isFile).then(function (uniqueName) {
+                        resolvedName = uniqueName;
+                        return transferCOSItem(item, sourcePath, targetPath, resolvedName, action);
+                    });
+                }
+
+                reservedNames[reservedKey] = true;
+                return transferCOSItem(item, sourcePath, targetPath, resolvedName, action);
+            }).then(function () {
+                if (wasConflict) {
+                    return;
+                }
+                var copiedItem = getCWDObjects();
+                copiedItem.name = resolvedName;
+                copiedItem.filterPath = targetPath === "/" ? "" : targetPath;
+                copiedItem.isFile = item.isFile;
+                copiedItem.hasChild = !item.isFile;
+                files.push(copiedItem);
+            });
+        });
+    }, Promise.resolve()).then(function () {
+        var error = null;
+        if (conflicts.length > 0) {
+            error = {
+                code: "400",
+                message: "A file or folder with the same name already exists.",
+                fileExists: conflicts
+            };
+        }
+        responseDetails(res, {
+            files: files,
+            error: error,
+            details: null,
+            cwd: null
+        });
+    }).catch(function (error) {
+        console.error(error);
+        responseDetails(res, {
+            files: files,
+            error: {
+                code: isCOSNotFound(error) ? "404" : "500",
+                message: isCOSNotFound(error)
+                    ? "The source file or folder could not be found. The operation may be partially complete; refresh and verify the source and destination before retrying."
+                    : "Unable to " + action + " the selected items. The operation may be partially complete; refresh and verify the source and destination before retrying.",
+                fileExists: null
+            },
+            details: null,
+            cwd: null
+        });
+    });
 }
 
 /**
  * Function to moves file(s) or folder(s)
  */
 function copyMoveOperations(action, req, res) {
-    var req = req;
-    var res = res;
-    promiseList = [];
-
-    cos.listObjects({ Bucket: awsConfig.bucketName, Delimiter: "" + req.body.path.substr(1, req.body.path.length) + req.body.data[0].name + "/", Prefix: "" + req.body.path.substr(1, req.body.path.length) + req.body.data[0].name + "/", Marker: "" + req.body.path.substr(1, req.body.path.length) + req.body.data[0].name + "/" }, function (err, data) {
-        var tree;
-        if (data.Contents.length > 0) {
-            tree = getFolder(data.Contents);
-        } else if (!req.body.data[0].isFile) {
-            tree = getFolder([{ "Key": data.Prefix }]);
-        } else {
-            promiseList.push(new Promise((resolve, reject) => {
-                cos.getObject({
-                    Bucket: awsConfig.bucketName,
-                    Key: data.Prefix.substr(0, data.Prefix.length - 1)
-                }).promise().then(function (data) {
-                    if (Array.isArray(req.body.names)) {
-                        for (var i = 0; i < req.body.names.length; i++) {
-                            var tempPath = path.join("./temp/", data.$response.request.params.Key);
-                            if (path.extname(tempPath) != "") {
-                                cos.putObject({
-                                    Bucket: awsConfig.bucketName,
-                                    Key: (req.body.targetPath + req.body.names[i]).substr(1, (req.body.targetPath + req.body.names[i]).length),
-                                    Body: Buffer.from(data.Body, 'base64'),
-                                    ContentType: ContentType
-                                }).promise().then(function (data) {
-                                });
-                            }
-                        }
-                        resolve();
-                    }
-                });
-            }));
-        }
-        for (item in tree) {
-            if (tree[item].path !== "") {
-                if (req.body.data[0].filterPath == "/") {
-                    cos.putObject({
-                        Bucket: awsConfig.bucketName,
-                        Key: (req.body.targetPath + item).substr(1, ((req.body.targetPath + item).length - 1)),
-                    }).promise().then(function (data) {
-                    });
-                } else {
-                    cos.putObject({
-                        Bucket: awsConfig.bucketName,
-                        Key: (req.body.targetPath + req.body.names[0] + "/").substr(1, ((req.body.targetPath + req.body.names[0] + "/").length - 1)),
-                    }).promise().then(function (data) {
-                    });
-                }
-            }
-        }
-        if (data.Contents.length > 0) {
-            for (var i = 0; i < data.Contents.length; i++) {
-                promiseList.push(new Promise((resolve, reject) => {
-                    cos.getObject({
-                        Bucket: awsConfig.bucketName,
-                        Key: data.Contents[i].Key
-                    }).promise().then(function (data) {
-                        var tempPath = path.join("./temp/", data.$response.request.params.Key);;
-                        var fileName = path.basename(data.$response.request.params.Key);
-                        if (path.extname(tempPath) != "") {
-                            cos.putObject({
-                                Bucket: awsConfig.bucketName,
-                                Key: (req.body.targetPath + req.body.names[0] + "/" + fileName).substr(1, ((req.body.targetPath + req.body.names[0] + "/" + fileName).length - 1)),
-                                Body: Buffer.from(data.Body, 'base64'),
-                                ContentType: ContentType
-                            }).promise().then(function (data) {
-                            });
-                        } else {
-                            cos.putObject({
-                                Bucket: awsConfig.bucketName,
-                                Key: (req.body.targetPath + req.body.names[0] + "/" + fileName + "/").substr(1, ((req.body.targetPath + req.body.names[0] + "/" + fileName + "/").length - 1)),
-                                Body: Buffer.from(data.Body, 'base64'),
-                                ContentType: ContentType
-                            }).promise().then(function (data) {
-                            });
-                        }
-                        resolve();
-                    });
-                }));
-            }
-        }
-
-        Promise.all(promiseList).then(data => {
-            var cwd = getCWDObjects();
-            var files = [];
-            hasChild(req.body.path.substr(1, req.body.path.length) + "/").then(function (data) {
-                for (var i = 0; i < req.body.names.length; i++) {
-                    cwd.name = req.body.names[i];
-                    cwd.filterPath = req.body.targetPath === "/" ? "" : req.body.targetPath;
-                    cwd.isFile = req.body.data[i].isFile;
-                    cwd.hasChild = !req.body.data[i].isFile;
-                    cwd.type = "";
-                    files.push(cwd);
-                }
-                if (action == "move") {
-                    deleteFile(req, req.body.name, res).then(function (data) {
-                        response = {
-                            files: files, error: null,
-                            details: null, cwd: null
-                        };
-                        responseDetails(res, response);
-                    })
-                } else {
-                    response = {
-                        files: files, error: null,
-                        details: null, cwd: null
-                    };
-                    responseDetails(res, response);
-                }
-            });
-        });
-    }.bind(this));
+    copyItems(req, res, action);
 }
+
+app.post('/', function (req, res, next) {
+    if (!req.body || req.body.action !== "rename") {
+        return next();
+    }
+
+    var item = Array.isArray(req.body.data) ? req.body.data[0] : null;
+    if (!item || typeof req.body.newName !== "string") {
+        return next();
+    }
+
+    var sourcePath = typeof item.filterPath === "string" ? item.filterPath : req.body.path;
+    var destinationKey = getCOSKey(sourcePath, req.body.newName);
+    getCopyDestinationState(destinationKey, item.isFile).then(function (state) {
+        if (state.exists) {
+            getErrorDetails(req, res, req.body.newName);
+            return;
+        }
+        next();
+    }).catch(function (error) {
+        console.error(error);
+        responseDetails(res, {
+            files: null,
+            error: {
+                code: "500",
+                message: "Unable to verify whether the destination name already exists."
+            },
+            details: null,
+            cwd: null
+        });
+    });
+});
 
 app.post('/', function (req, res) {
     req.setTimeout(0);
@@ -1121,16 +1321,7 @@ app.post('/', function (req, res) {
         var response, cwdFile = {};
         if (req.body.path != "/") {
             cos.listObjects({ Bucket: awsConfig.bucketName, Delimiter: "/", Prefix: "" + req.body.path.substr(1, req.body.path.length).replace("//", "/"), Marker: "" + req.body.path.substr(1, req.body.path.length).replace("//", "/") }, function (err, data, array) {
-                cwdFile = {
-                    name: req.body.data[0].name,
-                    size: 0,
-                    isFile: false,
-                    dateModified: req.body.data[0].dateCreated,
-                    dateCreated: req.body.data[0].dateModified,
-                    filterPath: req.body.data[0].filterPath,
-                    type: "",
-                    hasChild : data.CommonPrefixes.length > 0 ? true : false
-                };
+                cwdFile = getCurrentFolderDetails(req, data.CommonPrefixes.length > 0);
                 getFilesList(req).then(data => {
                     response = {
                         cwd: cwdFile,
