@@ -9,12 +9,15 @@ const limiter = rateLimit({
   });
 const AWS = require('ibm-cos-sdk');
 const path = require('path');
+const os = require('os');
 const bodyParser = require("body-parser");
 const archiver = require('archiver');
 const multer = require('multer');
 const fs = require('fs');
 const cors = require('cors')
 const fsExtra = require('fs-extra');
+const uploadTempPrefix = path.join(os.tmpdir(), 'ibm-cos-file-manager-upload');
+const downloadTempPrefix = path.join(os.tmpdir(), 'ibm-cos-file-manager-download');
 // Sets default config to development node
 const config = require('config');
 // Get config variables
@@ -23,8 +26,6 @@ const awsConfig = config.get('config');
 var cos = new AWS.S3(awsConfig);
 // Store the list of promised cloud objects
 var promiseList = [];
-// Multer to upload the files to the server
-var fileName = [];
 // Sets the response content type
 const ContentType = 'application/octet-stream';
 // MULTER CONFIG: To get file photos to temp server storage
@@ -34,14 +35,17 @@ const multerConfig = {
 
         // Specify destination
         destination: function (req, file, next) {
-            if (!fs.existsSync("./temp/")) {
-                fs.mkdirSync("./temp/");
+            try {
+                if (!req.uploadTempDir) {
+                    req.uploadTempDir = fs.mkdtempSync(uploadTempPrefix + '-');
+                }
+                next(null, req.uploadTempDir);
+            } catch (err) {
+                next(err);
             }
-            next(null, './temp');
         },
         // Specify the filename to be unique
         filename: function (req, file, next) {
-            fileName.push(file.originalname);
             next(null, file.originalname);
         }
     }),
@@ -76,35 +80,36 @@ app.get('/GetImage', function (req, res) {
 /**
  * Handles the upload request
  */
-app.post('/Upload', multer(multerConfig).any('uploadFiles'), function (req, res) {
-    if (!fs.existsSync("./temp/")) {
-        fs.mkdirSync("./temp/");
-    }
-    for (var index = 0; index < fileName.length; index++) {
-        var id = index;
-        var data = fs.readFileSync("./temp/" + fileName[id]);
-        var uploadedFileName = fileName[id];
-        promiseList.push(new Promise((resolve, reject) => {
-            cos.putObject({
-                Bucket: awsConfig.bucketName,
-                Key: (req.body.path + uploadedFileName).substr(1, (req.body.path + uploadedFileName).length),
-                Body: Buffer.from(data, 'base64'),
-                ContentType: ContentType
-            }, function (data) {
-                resolve();
-            })
-        }));
-    }
-    Promise.all(promiseList).then(function (data) {
-        res.send('Success');
-        fileName = [];
-        fsExtra.emptyDir("./temp")
-            .then(() => {
-                fs.rmdirSync("./temp")
-            })
-            .catch(err => {
-                console.error(err)
-            })
+app.post('/Upload', function (req, res) {
+    multer(multerConfig).any('uploadFiles')(req, res, function (uploadErr) {
+        var cleanup = function () {
+            if (req.uploadTempDir) {
+                fsExtra.remove(req.uploadTempDir).catch(console.error);
+            }
+        };
+        if (uploadErr) {
+            cleanup();
+            console.error(uploadErr);
+            return res.status(500).send('Unable to upload the selected files.');
+        }
+        var uploads = (req.files || []).map(function (file) {
+            return new Promise(function (resolve, reject) {
+                cos.putObject({
+                    Bucket: awsConfig.bucketName,
+                    Key: (req.body.path + file.originalname).substr(1),
+                    Body: fs.readFileSync(file.path),
+                    ContentType: ContentType
+                }, function (err) {
+                    err ? reject(err) : resolve();
+                });
+            });
+        });
+        Promise.all(uploads).then(function () {
+            res.send('Success');
+        }).catch(function (err) {
+            console.error(err);
+            res.status(500).send('Unable to upload the selected files.');
+        }).then(cleanup);
     });
 });
 
@@ -152,111 +157,147 @@ var getFolder = (function () {
 /**
  * Downloads a file(s) or folder(s)
  */
-app.post('/Download', function (req, res) {
-    if (!fs.existsSync("./temp/")) {
-        fs.mkdirSync("./temp/");
-    }
-    var downloadObj = JSON.parse(req.body.downloadInput);
-    if (downloadObj.names.length === 1 && downloadObj.data[0].isFile) {
-        cos.getObject({
-            Bucket: awsConfig.bucketName,
-            Key: downloadObj.names[0],
-        }).promise().then(function (data) {
-            var bitmap = new Buffer(data.Body, 'base64');
-            // Write buffer to file
-            fs.writeFileSync("./temp/" + downloadObj.names[0], bitmap);
-            res.download("./temp/" + downloadObj.names[0]);
-            fsExtra.emptyDir("./temp")
-                .then(() => {
-                    fs.rmdirSync("./temp")
-                })
-                .catch(err => {
-                });
-        });
-    } else {
-        var archive = archiver('zip', {
-            gzip: true,
-            zlib: { level: 9 } // Sets the compression level.
-        });
-        downloadObj.data.forEach(function (item, index, downloadObj) {
-            var downloadObj = JSON.parse(req.body.downloadInput);
-            archive.on('error', function (err) {
-                throw err;
-            });
-            if (item.isFile) {
-                cos.getObject({
-                    Bucket: awsConfig.bucketName,
-                    Key: item.name,
-                }).promise().then(function (data) {
-                    var bitmap = new Buffer(data.Body, 'base64');
-                    folder = item.name;
-                    fs.writeFileSync("./temp/" + item.name, bitmap);
-                });
-            }
-            else {
-                cos.listObjects({ Bucket: awsConfig.bucketName, Delimiter: "" + downloadObj.path.substr(1, downloadObj.path.length) + downloadObj.data[index].name + "/", Prefix: "" + downloadObj.path.substr(1, downloadObj.path.length) + downloadObj.data[index].name + "/", Marker: "" + downloadObj.path.substr(1, downloadObj.path.length) + downloadObj.data[index].name + "/" }, function (err, data) {
-                    var tree;
-                    if (data.Contents.length > 0) {
-                        tree = getFolder(data.Contents);
-                    } else {
-                        tree = getFolder([{ "Key": data.Prefix }]);
-                    }
-                    for (item in tree) {
-                        if (tree[item].path !== "" && !fs.existsSync("./temp/" + tree[item].path)) {
-                            fs.mkdirSync("./temp/" + tree[item].path);
-                        }
-                    }
-                    if (data.Contents.length > 0) {
-                        for (var i = 0; i < data.Contents.length; i++) {
-                            promiseList.push(new Promise((resolve, reject) => {
-                                cos.getObject({
-                                    Bucket: awsConfig.bucketName,
-                                    Key: data.Contents[i].Key
-                                }).promise().then(function (data) {
-                                    var tempPath = path.join("./temp/", data.$response.request.params.Key);;
-                                    var bitmap = new Buffer(data.Body.buffer, 'base64');
-                                    if (path.extname(tempPath) != "") {
-                                        fs.writeFileSync(tempPath, bitmap);
-                                    }
-                                    resolve(tempPath);
-                                });
-                            }));
-                        }
-                    }
+app.post('/Download', async function (req, res) {
+    var requestTempDir;
+    try {
+        var downloadObj = JSON.parse(req.body.downloadInput);
+        requestTempDir = fs.mkdtempSync(downloadTempPrefix + '-');
+        var filesDir = path.join(requestTempDir, 'files');
+        fs.mkdirSync(filesDir);
 
-                    Promise.all(promiseList).then(data => {
-                        if (promiseList.length > 0) {
-                            var archive = archiver('zip', {
-                                gzip: true,
-                                zlib: { level: 9 } // Sets the compression level.
-                            });
-                            var output = fs.createWriteStream('./Files.zip');
-                            archive.directory('./temp/', "zip");
-                            archive.pipe(output);
-                            archive.finalize();
-                            output.on('close', function () {
-                                var stat = fs.statSync(output.path);
-                                res.writeHead(200, {
-                                    'Content-disposition': 'attachment; filename=Files.zip; filename*=UTF-8',
-                                    'Content-Type': 'APPLICATION/octet-stream',
-                                    'Content-Length': stat.size
-                                });
-                                var fileStream = fs.createReadStream(output.path);
-                                fileStream.pipe(res);
-                                fsExtra.emptyDir("./temp")
-                                    .then(() => {
-                                        fs.rmdirSync("./temp")
-                                    })
-                                    .catch(err => {
-                                        console.error(err)
-                                    })
-                            });
-                        }
-                        promiseList = [];
-                    });
-                }.bind(this));
+        function getObjectKey(name, item) {
+            var itemPath = item && typeof item.filterPath === 'string' ? item.filterPath : downloadObj.path;
+            if (typeof itemPath !== 'string') {
+                throw new Error('Download path is missing.');
+            }
+            return (itemPath.replace(/\/+$/, '') + '/' + name.replace(/^\/+/, '')).replace(/^\/+/, '');
+        }
+
+        function getTargetPath(basePath, relativePath) {
+            var parts = relativePath.replace(/\\/g, '/').split('/');
+            if (parts.some(function (part) { return !part || part === '..' || part === '.'; })) {
+                throw new Error('Invalid relative path in download item.');
+            }
+            return path.join.apply(path, [basePath].concat(parts));
+        }
+
+        function writeObject(key, targetPath) {
+            return cos.getObject({
+                Bucket: awsConfig.bucketName,
+                Key: key
+            }).promise().then(function (result) {
+                fsExtra.ensureDirSync(path.dirname(targetPath));
+                fs.writeFileSync(targetPath, result.Body);
+            });
+        }
+
+        async function settleAll(promises) {
+            var results = await Promise.allSettled(promises);
+            var rejected = results.find(function (result) { return result.status === 'rejected'; });
+            if (rejected) {
+                throw rejected.reason;
+            }
+        }
+
+        if (downloadObj.names.length === 1 && downloadObj.data[0].isFile) {
+            var filePath = getTargetPath(filesDir, path.basename(downloadObj.names[0]));
+            await writeObject(getObjectKey(downloadObj.names[0], downloadObj.data[0]), filePath);
+            return res.download(filePath, path.basename(downloadObj.names[0]), function (err) {
+                fsExtra.remove(requestTempDir).catch(console.error);
+                if (err) {
+                    console.error(err);
+                    if (!res.headersSent) {
+                        res.status(500).end();
+                    }
+                }
+            });
+        }
+
+        var fileNameCounts = downloadObj.data.reduce(function (counts, item) {
+            var itemName = path.basename(item.name.replace(/[\\/]+$/, '')).toLowerCase();
+            counts[itemName] = (counts[itemName] || 0) + 1;
+            return counts;
+        }, {});
+        var selectedItems = downloadObj.data.map(async function (item) {
+            var objectKey = getObjectKey(item.name, item);
+            if (item.isFile) {
+                var fileName = path.basename(item.name);
+                var relativeFilePath = fileNameCounts[fileName.toLowerCase()] > 1 ? objectKey : fileName;
+                return writeObject(objectKey, getTargetPath(filesDir, relativeFilePath));
+            }
+
+            var folderPrefix = objectKey.replace(/\/+$/, '') + '/';
+            var marker;
+            var objects = [];
+            var page;
+            do {
+                page = await cos.listObjects({
+                    Bucket: awsConfig.bucketName,
+                    Prefix: folderPrefix,
+                    Marker: marker
+                }).promise();
+                var pageObjects = page.Contents || [];
+                objects = objects.concat(pageObjects);
+                marker = page.IsTruncated
+                    ? (page.NextMarker || (pageObjects.length && pageObjects[pageObjects.length - 1].Key))
+                    : null;
+                if (page.IsTruncated && !marker) {
+                    throw new Error('COS returned a truncated folder listing without a continuation marker.');
+                }
+            } while (marker);
+
+            var folderName = path.basename(item.name.replace(/[\\/]+$/, ''));
+            if (fileNameCounts[folderName.toLowerCase()] > 1) {
+                folderName = folderPrefix.replace(/\/+$/, '');
+            }
+            var folderPath = getTargetPath(filesDir, folderName);
+            fsExtra.ensureDirSync(folderPath);
+            await settleAll(objects.filter(function (object) {
+                return object.Key !== folderPrefix;
+            }).map(function (object) {
+                var relativeKey = object.Key.slice(folderPrefix.length);
+                if (object.Key.endsWith('/')) {
+                    var relativeFolderPath = relativeKey.replace(/\/+$/, '');
+                    if (relativeFolderPath) {
+                        fsExtra.ensureDirSync(getTargetPath(folderPath, relativeFolderPath));
+                    }
+                    return Promise.resolve();
+                }
+                return writeObject(object.Key, getTargetPath(folderPath, relativeKey));
+            }));
+        });
+
+        await settleAll(selectedItems);
+
+        var zipPath = path.join(requestTempDir, 'Files.zip');
+        var archive = archiver('zip', { zlib: { level: 9 } });
+        var output = fs.createWriteStream(zipPath);
+        await new Promise(function (resolve, reject) {
+            output.once('close', resolve);
+            output.once('error', reject);
+            archive.once('error', reject);
+            archive.pipe(output);
+            archive.directory(filesDir, false);
+            archive.finalize();
+        });
+
+        return res.download(zipPath, 'Files.zip', function (err) {
+            fsExtra.remove(requestTempDir).catch(console.error);
+            if (err) {
+                console.error(err);
+                if (!res.headersSent) {
+                    res.status(500).end();
+                }
             }
         });
+    } catch (err) {
+        if (requestTempDir) {
+            await fsExtra.remove(requestTempDir).catch(console.error);
+        }
+        console.error(err);
+        if (!res.headersSent) {
+            res.status(500).send('Unable to download the selected items.');
+        }
     }
 });
 
@@ -819,9 +860,6 @@ app.post('/', function (req, res) {
 
     // Action to renames a file(s) or folder(s)
     if (req.body.action === "rename") {
-        if (!fs.existsSync("./temp/")) {
-            fs.mkdirSync("./temp/");
-        }
         var req = req;
         promiseList = [];
 
@@ -845,8 +883,7 @@ app.post('/', function (req, res) {
                         Bucket: awsConfig.bucketName,
                         Key: keyValue
                     }).promise().then(function (data) {
-                        var tempPath = path.join("./temp/", data.$response.request.params.Key);;
-                        if (path.extname(tempPath) != "") {
+                        if (path.extname(data.$response.request.params.Key) != "") {
                             var key;
                             if (req.body.path == "/") {
                                 key = req.body.newName;
@@ -923,8 +960,7 @@ app.post('/', function (req, res) {
                             Bucket: awsConfig.bucketName,
                             Key: data.Contents[i].Key
                         }).promise().then(function (data) {
-                            var tempPath = path.join("./temp/", data.$response.request.params.Key);;
-                            if (path.extname(tempPath) != "") {
+                            if (path.extname(data.$response.request.params.Key) != "") {
                                 cos.putObject({
                                     Bucket: awsConfig.bucketName,
                                     Key: data.$response.request.params.Key.replace(req.body.name, (req.body.newName)),
@@ -963,13 +999,6 @@ app.post('/', function (req, res) {
 
                         }, 3000);
                     }
-                    fsExtra.emptyDir("./temp")
-                        .then(() => {
-                            fs.rmdirSync("./temp")
-                        })
-                        .catch(err => {
-
-                        })
                 });
             });
         }.bind(this));
